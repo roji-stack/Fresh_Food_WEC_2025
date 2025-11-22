@@ -1,0 +1,439 @@
+logic.py 
+- remove collision with trench walls
+- parse min and max depth from given dataset
+- add a healthy reef saturation color to biome tints
+- add a food web rules initialization
+
+import pandas as pd
+import numpy as np
+from functools import reduce
+from flask import Flask, request, jsonify
+from flask_cors import CORS
+import json
+import os
+import random
+import logic
+
+# Import the logic brain
+from logic import process_cell_data
+
+# Config
+app = Flask(__name__)
+CORS(app)
+
+# Global variable to hold master database in memory
+MASTER_DB = None
+METADATA = None
+FOOD_WEB_RULES = {}
+
+def load_metadata():
+    """Loads the metadata.json file to get grid size and game rules."""
+    global METADATA
+    try:
+        with open('metadata.json', 'r') as f:
+            METADATA = json.load(f)
+        print(" -> Loaded metadata.json")
+    except Exception as e:
+        print(f" !! Failed to load metadata.json: {e}")
+        METADATA = {"grid": {"rows": 50, "cols": 50}, "biomes": []}
+
+def initialize():
+    """
+    Main startup function. Loads all CSVs and builds the Master DB.
+    Call this from your backend before starting the server.
+    """
+    global MASTER_DB, FOOD_WEB_RULES, MIN_DEPTH, MAX_DEPTH
+    
+    print("Loading Game World...")
+    
+    load_metadata()
+    fw_df = pd.read_csv('food_web.csv')
+    FOOD_WEB_RULES = fw_df.groupby('predator')['prey'].apply(list).to_dict()
+    print(f" -> Loaded Food Web Rules ({len(FOOD_WEB_RULES)} predators)")
+
+    filenames = ['cells.csv', 'currents.csv', 'hazards.csv', 'life.csv', 'poi.csv', 'resources.csv', 'corals.csv']
+    
+    dfs = []
+    for f in filenames:
+        if os.path.exists(f):
+            try:
+                df = pd.read_csv(f)
+                
+                # --- FIX FOR INDEX COLLISION ---
+                if 'row' in df.columns and 'col' in df.columns:
+                    original_len = len(df)
+                    df = df.groupby(['row', 'col'], as_index=False).first()
+                    if len(df) < original_len:
+                        print(f"    ! Resolved duplicates in {f} ({original_len} -> {len(df)})")
+                
+                dfs.append(df)
+                print(f" -> Loaded {f}")
+            except Exception as e:
+                print(f" !! Failed to load {f}: {e}")
+            
+    if not dfs:
+        print("CRITICAL ERROR: No files loaded.")
+        return
+
+    try:
+        # Merge Dataframes
+        df_final = reduce(lambda left, right: pd.merge(left, right, on=['row', 'col'], how='left'), dfs)
+        
+        # Verify unique index before setting it
+        df_final = df_final.drop_duplicates(subset=['row', 'col'])
+        df_final.set_index(['row', 'col'], inplace=True)
+
+        # Clean Data (NaN -> None)
+        MASTER_DB = df_final.where(pd.notnull(df_final), None)
+        logic.MIN_DEPTH = float(MASTER_DB['depth_m'].min())
+        logic.MAX_DEPTH = float(MASTER_DB['depth_m'].max())
+        print(f" -> Updated Logic Depth Range: {logic.MIN_DEPTH}m to {logic.MAX_DEPTH}m")
+        print(f"World Gen Complete. {len(MASTER_DB)} grids loaded.")
+        
+    except Exception as e:
+        print(f"CRITICAL ERROR during merging: {e}")
+        import traceback
+        traceback.print_exc()
+
+def export_debug_csv(filename="world_data.csv"):
+    """Helper to save current state to file."""
+    if MASTER_DB is not None:
+        try:
+            # Delete old file if it exists 
+            if os.path.exists(filename):
+                os.remove(filename)
+                print(f"DEBUG: Deleted old {filename}")
+
+            MASTER_DB.to_csv(filename)
+            print(f"DEBUG: Saved DB to {filename}")
+            return True
+        except Exception as e:
+            print(f"DEBUG: Failed to save CSV: {e}")
+    return False
+
+def get_data_at_coordinates(row, col):
+    global MASTER_DB
+    if MASTER_DB is None:
+        return None
+    try:
+        # Fetch the raw row (The "Large Dictionary")
+        raw_data = MASTER_DB.loc[(row, col)]
+        
+        # SIMPLIFIED CALL: Just pass raw_data!
+        processed_data = process_cell_data(
+            row=row, 
+            col=col, 
+            cell_data=raw_data, 
+            food_web_rules=FOOD_WEB_RULES
+        )
+        
+        return processed_data
+
+    except KeyError:
+        return None
+    
+# --- API ROUTES ---
+
+@app.route('/api/meta', methods=['GET'])
+def get_metadata():
+    return jsonify(METADATA)
+
+@app.route('/api/world', methods=['GET'])
+def get_world():
+    """
+    Returns the ENTIRE map. 
+    Necessary for the frontend to render colors/currents before the boat moves.
+    """
+    if MASTER_DB is None: return jsonify({"error": "DB Loading..."}), 500
+    
+    output = []
+    # Using reset_index to iterate efficiently
+    for index, row in MASTER_DB.reset_index().iterrows():
+        # We call the helper function to ensure logic is consistent
+        data = get_data_at_coordinates(int(row['row']), int(row['col']))
+        if data:
+            output.append(data)
+            
+    return jsonify(output)
+
+@app.route('/api/fish', methods=['POST'])
+def fish_action():
+    data = request.json
+    r, c = int(data.get('row')), int(data.get('col'))
+    
+    if MASTER_DB is None: return jsonify({"error": "No DB"}), 500
+    
+    try:
+        # 1. Get Reference to Cell Data
+        # We use .at to ensure we are grabbing the specific object
+        current_fish_list = MASTER_DB.at[(r, c), 'fish_list']
+        current_density = MASTER_DB.at[(r, c), 'density']
+        
+        if not current_fish_list:
+            return jsonify({
+                "status": "fail", 
+                "message": "Water is empty.",
+                "duration": 1.0
+            })
+
+        # 2. Pick a fish (Weighted Randomness is better, but simple random is fine for now)
+        target_fish = random.choice(current_fish_list)
+        
+        # 3. Calculate Catch Chance (Friend's Logic)
+        # Use the cell's global density, or the specific fish's density if available
+        success_chance = float(target_fish.get('density', 0.5)) * 2.0
+        success = random.random() < success_chance
+        
+        if success:
+            # Update Density
+            new_density = max(0, current_density - 0.1)
+            MASTER_DB.at[(r, c), 'density'] = new_density
+            
+            # --- PERFORMANCE FIX: Removed export_debug_csv() ---
+            # Only save on shutdown or via a specific admin route
+            
+            # --- LOGIC ADDITION: Immediate Ecosystem Feedback ---
+            # Check if we just destabilized the sector
+            trophic_status, warnings, _ = logic.analyze_food_web(current_fish_list, FOOD_WEB_RULES)
+            
+            eco_alert = None
+            if new_density < 0.1:
+                    # --- CRITICAL FIX: Remove the fish from the population ---
+                current_fish_list.remove(target_fish)
+                
+                # Update the DB with the new list (Required for Pandas object consistency)
+                MASTER_DB.at[(r, c), 'fish_list'] = current_fish_list
+                eco_alert = "⚠️ SECTOR DEPLETED"
+            elif trophic_status == "Unbalanced":
+                eco_alert = f"⚠️ FOOD CHAIN BROKEN: {warnings[0] if warnings else 'Unknown'}"
+            
+            # Calculate Duration
+            trophic = target_fish.get('trophic_level', 1)
+            duration = 1.5 + (trophic * 1.0)
+            
+            return jsonify({
+                "status": "success",
+                "message": f"Caught {target_fish['species']}!",
+                "loot": target_fish['species'],
+                "value": target_fish['value'],
+                "duration": round(duration, 1),
+                "eco_alert": eco_alert,
+                "remaining_fish": len(current_fish_list) # Helpful for UI
+            })
+        else:
+            return jsonify({
+                "status": "fail",
+                "message": "The line broke!",
+                "duration": 1.5
+            })
+
+    except Exception as e:
+        print(f"Fishing Error: {e}") # Print to console for debugging
+        return jsonify({"status": "error", "message": str(e)})
+
+if __name__ == '__main__':
+    initialize()
+    export_debug_csv()
+    app.run(debug=True, port=5000)
+
+    import math
+
+# --- VISUAL CONFIGURATION ---
+# These colors create the gradient from shallow to deep
+SHALLOW_COLOR = (46, 139, 139)  # Teal/Cyan (200m)
+DEEP_COLOR = (5, 10, 31)        # Midnight Blue (7000m)
+
+MIN_DEPTH = 200.0
+MAX_DEPTH = 7000.0 # parse to find max and min depth using panda
+
+def lerp(start, end, t):
+    """Linear Interpolation: Mixes two numbers based on t (0.0 to 1.0)."""
+    return start + (end - start) * t
+
+def hex_from_rgb(rgb):
+    return "#{:02x}{:02x}{:02x}".format(int(rgb[0]), int(rgb[1]), int(rgb[2]))
+
+def get_dynamic_color(depth, biome, health_index):
+    """
+    Generates a procedural color.
+    1. Base: Interpolates between Teal and Navy based on Depth.
+    2. Tint: Adds Red for Vents, Grey for Walls.
+    3. Status: Desaturates if the Reef is dying.
+    """
+    # Clamp depth to range
+    safe_depth = max(MIN_DEPTH, min(depth, MAX_DEPTH))
+    t = (safe_depth - MIN_DEPTH) / (MAX_DEPTH - MIN_DEPTH)
+    
+    # Calculate Base RGB
+    r = lerp(SHALLOW_COLOR[0], DEEP_COLOR[0], t)
+    g = lerp(SHALLOW_COLOR[1], DEEP_COLOR[1], t)
+    b = lerp(SHALLOW_COLOR[2], DEEP_COLOR[2], t)
+    
+    # Biome Tints
+    if biome == 'hydrothermal':
+        r = min(255, r + 50) # Reddish tint for heat
+        g = max(0, g - 20)
+        b = max(0, b - 20)
+    elif biome == 'trench_wall':
+        # Darken and desaturate for rock walls
+        r, g, b = r*0.6, g*0.6, b*0.6
+
+    # Reef Health Overlay
+    if health_index <= 0.5:
+        # Turn it sickly grey/white
+        avg = (r + g + b) / 3
+        r, g, b = avg + 20, avg + 20, avg + 20
+    elif health_index <= 0.75:
+        # Slightly desaturate
+        avg = (r + g + b) / 3
+        r = lerp(r, avg, 0.3)
+        g = lerp(g, avg, 0.3)
+        b = lerp(b, avg, 0.3)
+    elif health_index > 0.75:
+        # Slightly enhance saturation
+        avg = (r + g + b) / 3
+        r = lerp(avg, r, 0.2)
+        g = lerp(avg, g, 0.2)
+        b = lerp(avg, b, 0.2)
+    return hex_from_rgb((r, g, b))
+
+def analyze_food_web(fish_list, food_web_rules):
+    """
+    Checks if predators are starving because you caught all their prey.
+    """
+    warnings = []
+    species_present = set(f['species'] for f in fish_list)
+    
+    # Simple Biodiversity Score (0.0 to 1.0)
+    biodiversity_score = min(1.0, len(species_present) / 4.0)
+    
+    # Starvation Check
+    for fish in fish_list:
+        predator = fish['species']
+        if predator in food_web_rules:
+            prey_options = food_web_rules[predator]
+            # Is any prey present?
+            has_food = any(prey in species_present for prey in prey_options)
+            
+            if not has_food:
+                warnings.append(f"{predator} is starving")
+
+    status = "Stable"
+    if len(warnings) > 0: status = "Unbalanced"
+    if not fish_list: status = "Empty"
+
+    return status, warnings, biodiversity_score
+
+# def calculate_reef_health(coral_data, hazard_list, biodiversity_score):
+#     """
+#     Determines if the coral is healthy based on hazards and fish life.
+#     """
+#     if not coral_data:
+#         return None, "No Reef"
+
+#     base_health = coral_data.get('health_index', 1.0)
+    
+#     # Hazard Impact
+#     is_acidic = any('acidic_zone' in h for h in hazard_list)
+#     if is_acidic:
+#         base_health -= 0.4 
+        
+#     # Biodiversity Impact (Fish protect reefs from algae)
+#     if biodiversity_score < 0.25:
+#         base_health -= 0.25
+
+#     # Return Status Label
+#     if base_health > 0.8: return base_health, "Thriving"
+#     elif base_health > 0.4: return base_health, "Stressed"
+#     else: return base_health, "Bleached"
+
+# In logic.py
+
+def process_cell_data(row, col, cell_data, food_web_rules):
+    """
+    The Main Function: Packages everything for React.
+    Now accepts the raw cell_data (row from MASTER_DB) and parses objects internally.
+    """
+    # --- DATA EXTRACTION ---
+    # Parse basic fields directly from the master dictionary
+    biome = cell_data.get('biome', 'unknown')
+    depth = cell_data.get('depth_m', 0)
+    hazards = cell_data.get('hazard_list', [])
+    fish = cell_data.get('fish_list', [])
+
+    # Reconstruct 'coral' object
+    coral = None
+    if cell_data.get('health_index') is not None and cell_data.get('health_index') != 0:
+        coral = {'health_index': cell_data['health_index']}
+
+    # Reconstruct 'poi' object
+    poi = None
+    if cell_data.get('poi_cat') is not None and cell_data.get('poi_cat') != 0:
+        poi = {
+            'category': cell_data.get('poi_cat'),
+            'description': cell_data.get('poi_desc'),
+            'label': cell_data.get('poi_label')
+        }
+
+    # Reconstruct 'resource' object
+    resource = None
+    if cell_data.get('res_type') is not None and cell_data.get('res_type') != 0:
+        resource = {
+            'type': cell_data.get('res_type'),
+            'description': cell_data.get('res_desc'),
+            'value': cell_data.get('res_val')
+        }
+
+    # --- SIMULATION ---
+    trophic_status, eco_warnings, bio_score = analyze_food_web(fish, food_web_rules)
+    # health_val, reef_status = calculate_reef_health(coral, hazards, bio_score) # (Commented out in your snippet)
+    
+    # --- VISUALS ---
+    # Use the extracted coral data or default to 1
+    current_health = coral.get('health_index', 1) if coral else 1
+    color = get_dynamic_color(depth, biome, current_health)
+    
+    # --- VECTORS (Currents) ---
+    u, v = cell_data.get('u_mps', 0), cell_data.get('v_mps', 0)
+    speed, stab = cell_data.get('speed_mps', 0), cell_data.get('stability', 'medium')
+    
+    vector_data = None
+    if speed > 0.1: # Only send vector if current is noticeable
+        angle = math.degrees(math.atan2(v, u))
+        vector_data = {
+            "rotation": angle, 
+            "magnitude": speed, 
+            "color": "#ffae00" if stab == 'low' else "#00d2ff"
+        }
+
+    # --- FINAL PACKAGE ---
+    return {
+        "id": f"{row},{col}",
+        "grid_pos": {"r": row, "c": col},
+        "visuals": {
+            "color": color,
+            "opacity": 1.0,
+            "poi_icon": poi.get('category') if poi else None,
+            "resource_icon": resource.get('type') if resource else None,
+            # "reef_status": reef_status
+        },
+        "vector": vector_data,
+        "simulation": {
+            "biodiversity_score": round(bio_score, 2),
+            "trophic_status": trophic_status,
+            "warnings": eco_warnings,
+            # "reef_health": round(health_val, 2) if health_val else None
+        },
+        "logic": {
+            "has_fish": len(fish) > 0,
+            "has_poi": poi is not None
+        },
+        "data": {
+            "biome": biome.replace("_", " ").title(),
+            "depth": int(depth),
+            "hazards": hazards,
+            "fish": fish,
+            "poi": poi,
+            "resource": resource
+        }
+    }
