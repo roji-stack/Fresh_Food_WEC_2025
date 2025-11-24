@@ -1,5 +1,7 @@
 # Sail and Seek - Deep Sea Exploration Game
 
+TOP 5 SUBMISSION AT WEC PROGRAMMING 2025
+
 A peaceful ocean exploration game built with React frontend and Flask backend. Navigate the depths, discover hidden locations, observe marine life, and complete missions at your own pace.
 
 ## Prerequisites
